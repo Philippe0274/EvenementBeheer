@@ -1,4 +1,9 @@
 ﻿# Changelog
+## 1.26.7
+- Hersteld: een nieuwe Kassa-export van dezelfde tablet boekt alleen nog de nieuwe verkopen, tickets en boeken.
+- Bij boeken meldt de app wat al geboekt was, en wat na boeking gewijzigd of verwijderd is (dat wordt niet automatisch aangepast).
+- Eindrapport telt elke ticket- en boekregistratie nog maar één keer.
+- Geen wijziging aan de Kassa Tool of het exportcontract.
 ## 1.26.6
 - Rollback: Beheercentrum is uit de normale UI gehaald; alle bestaande modules staan opnieuw rechtstreeks als gewone tabs zichtbaar.
 - Oude Beheercentrum-routes vallen terug naar Dashboard zodat de app niet meer vastloopt in de workflow-/runnerlaag.

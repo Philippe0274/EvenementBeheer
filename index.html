@@ -382,7 +382,7 @@ const {
 } = React;
 const STORAGE_KEY = "evenement_beheer_data_v4";
 const OLD_KEYS = ["evenement_beheer_data_v3", "evenement_beheer_data_v2", "evenement_beheer_data_v1"];
-const APP_VERSION = "1.26.6";
+const APP_VERSION = "1.26.7";
 const DATA_SCHEMA_VERSION = "2.0.0";
 const ARCHITECTURE_VERSION = "business-continuity-ledger-v1.0";
 const EVENT_LIFECYCLE_VERSION = "1.0.0";
@@ -964,6 +964,10 @@ const T = {
     kb_type_card: "Kaart",
     kb_type_payconiq: "Payconiq",
     kb_type_ticket_audit: "Ticketfeiten",
+    kx_dedupe_removed: "LET OP: verwijderd na boeking, staat nog geboekt. Corrigeer in Kassa Bewegingen",
+    kx_dedupe_changed: "LET OP: gewijzigd na boeking, NIET aangepast. Corrigeer in Kassa Bewegingen",
+    kx_dedupe_skipped: "Al eerder geboekt en nu overgeslagen (verkopen + tickets/boeken)",
+    kb_type_duplicate_audit: "Al eerder geboekt, overgeslagen (verkopen + tickets/boeken)",
     kb_type_price_change_audit: "Prijslijstmutaties",
     kb_add_correction: "Correctie toevoegen",
     kb_save_correction: "Correctie bewaren",
@@ -2244,6 +2248,10 @@ const T = {
     kb_type_card: "Carte",
     kb_type_payconiq: "Payconiq",
     kb_type_ticket_audit: "Faits tickets",
+    kx_dedupe_removed: "ATTENTION : supprimé après comptabilisation, toujours comptabilisé. Corrigez dans les mouvements de caisse",
+    kx_dedupe_changed: "ATTENTION : modifié après comptabilisation, NON adapté. Corrigez dans les mouvements de caisse",
+    kx_dedupe_skipped: "Déjà comptabilisé et ignoré maintenant (ventes + billets/livres)",
+    kb_type_duplicate_audit: "Déjà comptabilisé, ignoré (ventes + billets/livres)",
     kb_type_price_change_audit: "Mutations liste de prix",
     kb_add_correction: "Ajouter correction",
     kb_save_correction: "Enregistrer correction",
@@ -3897,7 +3905,20 @@ function berekenEindafrekening(data) {
   const budgetCents = Math.round((kosten.budget || 0) * 100);
   const budgetAfterCostsCents = budgetCents - totalCostsCents;
   const facts = data && data.kassaImports && Array.isArray(data.kassaImports.importedFacts) ? data.kassaImports.importedFacts.filter(item => item && isCurrentEvent(item)) : [];
-  const ticketCounts = facts.reduce((acc, fact) => {
+  // Elke ticket- en boekregistratie maar één keer tellen, ook als ze in meerdere exports zit.
+  const seenRegistrations = new Set();
+  const firstTime = item => {
+    if (!item.registrationId) return true;
+    if (seenRegistrations.has(item.registrationId)) return false;
+    seenRegistrations.add(item.registrationId);
+    return true;
+  };
+  const uniqueFacts = facts.map(fact => ({
+    ...fact,
+    tickets: (fact.tickets || []).filter(firstTime),
+    bookSales: (fact.bookSales || []).filter(firstTime)
+  }));
+  const ticketCounts = uniqueFacts.reduce((acc, fact) => {
     (fact.tickets || []).forEach(ticket => {
       const qty = parseInt(ticket.quantity, 10) || 0;
       if (ticket.type === "manifiesta") acc.manifesta += qty;else if (ticket.type === "external") acc.external += qty;
@@ -3908,7 +3929,7 @@ function berekenEindafrekening(data) {
     external: 0
   });
   const ticketMap = new Map();
-  facts.forEach(fact => {
+  uniqueFacts.forEach(fact => {
     (fact.tickets || []).forEach(ticket => {
       const qty = parseInt(ticket.quantity, 10) || 0;
       if (!qty) return;
@@ -3928,7 +3949,7 @@ function berekenEindafrekening(data) {
   });
   const ticketDetails = Array.from(ticketMap.values()).sort((a, b) => `${a.type}${a.eventName}${a.eventDate}`.localeCompare(`${b.type}${b.eventName}${b.eventDate}`));
   const bookMap = new Map();
-  facts.forEach(fact => {
+  uniqueFacts.forEach(fact => {
     (fact.bookSales || []).forEach(book => {
       const qty = parseInt(book.quantity, 10) || 0;
       const title = String(book.title || "").trim() || "Boek";
@@ -7120,7 +7141,7 @@ function App() {
       }
       const existingPreview = (currentImports.ledgerPreviews || []).some(item => item && item.batchId === batchId);
       if (existingPreview) return d;
-      const preview = buildKassaLedgerPreview(batch, facts, t);
+      const preview = buildKassaLedgerPreview(batch, dedupeKassaFacts(facts, batchId, currentImports), t);
       created = true;
       return {
         ...d,
@@ -7166,14 +7187,23 @@ function App() {
       showToast(!batchBeforeConfirm || !ledgerPreviewBeforeConfirm ? t.kx_post_ledger_blocked : t.kx_post_ledger_duplicate);
       return;
     }
-    if (!window.confirm(t.kx_post_ledger_confirm)) return;
+    const factsBeforeConfirm = (currentImportsBeforeConfirm.importedFacts || []).find(item => item && item.batchId === batchId);
+    const dedupeText = factsBeforeConfirm ? kassaDedupeMessage(dedupeKassaFacts(factsBeforeConfirm, batchId, currentImportsBeforeConfirm).dedupe, t) : "";
+    if (!window.confirm(dedupeText ? `${dedupeText}\n\n${t.kx_post_ledger_confirm}` : t.kx_post_ledger_confirm)) return;
     let posted = false;
     let blocked = false;
     setData(d => {
       const currentImports = d.kassaImports || defaultData.kassaImports;
       const currentFinance = d.finance || defaultData.finance;
       const batch = (currentImports.batches || []).find(item => item && item.id === batchId);
-      const ledgerPreview = (currentImports.ledgerPreviews || []).find(item => item && item.batchId === batchId);
+      const storedPreview = (currentImports.ledgerPreviews || []).find(item => item && item.batchId === batchId);
+      const facts = (currentImports.importedFacts || []).find(item => item && item.batchId === batchId);
+      // Opnieuw berekenen op het moment van boeken: intussen kan een andere export geboekt zijn.
+      const ledgerPreview = storedPreview && facts ? {
+        ...buildKassaLedgerPreview(batch, dedupeKassaFacts(facts, batchId, currentImports), t),
+        id: storedPreview.id,
+        createdAt: storedPreview.createdAt
+      } : storedPreview;
       if (!batch || !ledgerPreview) {
         blocked = true;
         return d;
@@ -7203,7 +7233,7 @@ function App() {
           files: currentImports.files || [],
           importedFacts: currentImports.importedFacts || [],
           ledgerPreviews: (currentImports.ledgerPreviews || []).map(item => item && item.batchId === batchId ? {
-            ...item,
+            ...ledgerPreview,
             status: "posted",
             ledgerStatus: "posted",
             postedAt,
@@ -9943,6 +9973,69 @@ function buildKassaImportedFacts(batch, fileRecord) {
   };
 }
 
+// Bescherming tegen dubbel boeken: een Kassa-export bevat altijd alle registraties van de tablet.
+function kassaFactSignature(facts, transactionId) {
+  const payment = (facts.payments || []).find(item => item.transactionId === transactionId) || {};
+  const lines = (facts.salesLines || []).filter(item => item.transactionId === transactionId)
+    .map(line => [line.officialArticleId || line.articleId || line.articleName, line.quantity, line.unitPriceCents, line.lineTotalCents].join(":")).sort();
+  return JSON.stringify([payment.method, payment.subtotalCents, payment.donationCents, payment.cashReceivedCents, payment.cashChangeGivenCents, payment.cardReceivedCents, payment.payconiqReceivedCents, lines]);
+}
+
+function dedupeKassaFacts(facts, batchId, kassaImports) {
+  const imports = kassaImports || {};
+  const postedIds = new Set((imports.batches || []).filter(batch => batch && batch.id !== batchId && (batch.ledgerStatus === "posted" || batch.status === "ledger_posted")).map(batch => batch.id));
+  const booked = (imports.importedFacts || []).filter(item => item && postedIds.has(item.batchId));
+  const stableId = id => !!id && !/^tx-\d+$/.test(id);
+  const bookedTx = new Map();
+  const bookedRegs = new Map();
+  booked.forEach(item => {
+    (item.transactions || []).forEach(tx => {
+      if (stableId(tx.transactionId) && !bookedTx.has(tx.transactionId)) bookedTx.set(tx.transactionId, { signature: kassaFactSignature(item, tx.transactionId), deviceId: tx.deviceId, eventId: tx.eventId });
+    });
+    [...(item.tickets || []), ...(item.bookSales || [])].forEach(reg => {
+      if (reg.registrationId) bookedRegs.set(reg.registrationId, item.batchId);
+    });
+  });
+  const current = (facts.transactions || []);
+  const skippedIds = new Set(current.filter(tx => bookedTx.has(tx.transactionId)).map(tx => tx.transactionId));
+  const changed = [...skippedIds].filter(id => kassaFactSignature(facts, id) !== bookedTx.get(id).signature);
+  const currentIds = new Set(current.map(tx => tx.transactionId));
+  const deviceId = ((imports.batches || []).find(batch => batch && batch.id === batchId) || {}).deviceId || current[0] && current[0].deviceId || "";
+  const eventId = facts.eventId || "";
+  const removed = [...bookedTx.entries()].filter(([id, info]) => deviceId && info.deviceId === deviceId && info.eventId === eventId && !currentIds.has(id)).map(([id]) => id);
+  const newTx = item => !skippedIds.has(item.transactionId);
+  const newReg = item => !item.registrationId || !bookedRegs.has(item.registrationId);
+  const result = {
+    ...facts,
+    transactions: current.filter(newTx),
+    salesLines: (facts.salesLines || []).filter(newTx),
+    payments: (facts.payments || []).filter(newTx),
+    tickets: (facts.tickets || []).filter(newReg),
+    bookSales: (facts.bookSales || []).filter(newReg)
+  };
+  const skippedRegs = (facts.tickets || []).length - result.tickets.length + (facts.bookSales || []).length - result.bookSales.length;
+  result.counts = {
+    ...(facts.counts || {}),
+    transactions: result.transactions.length,
+    salesLines: result.salesLines.length,
+    payments: result.payments.length,
+    tickets: result.tickets.length,
+    bookSales: result.bookSales.length,
+    books: result.bookSales.reduce((sum, item) => sum + (parseInt(item.quantity, 10) || 0), 0)
+  };
+  result.dedupe = { skipped: skippedIds.size, skippedRegs, changed, removed };
+  return result;
+}
+
+function kassaDedupeMessage(dedupe, t) {
+  if (!dedupe) return "";
+  const lines = [];
+  if (dedupe.skipped || dedupe.skippedRegs) lines.push(`${t.kx_dedupe_skipped}: ${dedupe.skipped} + ${dedupe.skippedRegs}`);
+  if (dedupe.changed.length) lines.push(`${t.kx_dedupe_changed}: ${dedupe.changed.length} (${dedupe.changed.map(id => id.slice(0, 8)).join(", ")})`);
+  if (dedupe.removed.length) lines.push(`${t.kx_dedupe_removed}: ${dedupe.removed.length} (${dedupe.removed.map(id => id.slice(0, 8)).join(", ")})`);
+  return lines.join("\n");
+}
+
 function buildKassaLedgerPreview(batch, facts, t) {
   const now = new Date().toISOString();
   const sumCents = (items, getter) => (items || []).reduce((sum, item) => sum + getKassaPreviewCents(getter(item)), 0);
@@ -9991,6 +10084,11 @@ function buildKassaLedgerPreview(batch, facts, t) {
     receivedCents: sumCents(facts.bookSales || [], book => book.receivedCents),
     auditOnly: true,
     financialImpact: "separate_book_sales"
+  });
+  const dedupe = facts.dedupe;
+  if (dedupe && (dedupe.skipped || dedupe.skippedRegs || dedupe.changed.length || dedupe.removed.length)) addEntry("duplicate_audit", `${t.kb_type_duplicate_audit}: ${dedupe.skipped} + ${dedupe.skippedRegs}`, 0, {
+    sourceCount: dedupe.skipped + dedupe.skippedRegs,
+    auditOnly: true
   });
   if ((facts.priceChanges || []).length) addEntry("price_change_audit", t.kx_facts_price_changes, 0, {
     sourceCount: facts.priceChanges.length,
@@ -10146,7 +10244,8 @@ function KassaBewegingenTab({
       payconiq: t.kb_type_payconiq,
       ticket_audit: t.kb_type_ticket_audit,
       book_sales_audit: t.kb_final_book_sales_info,
-      price_change_audit: t.kb_type_price_change_audit
+      price_change_audit: t.kb_type_price_change_audit,
+      duplicate_audit: row && row.label
     };
     return labels[row && row.type] || row && row.label || row && row.type || "-";
   };
